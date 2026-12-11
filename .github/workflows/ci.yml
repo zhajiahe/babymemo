@@ -63,7 +63,8 @@ jobs:
 
   webkit-e2e:
     name: Safari-engine WebKit E2E (simulated slow network)
-    runs-on: ubuntu-latest
+    # Playwright 1.56.1 does not ship WebKit for Ubuntu 26.04.
+    runs-on: ubuntu-24.04
     timeout-minutes: 14
     steps:
       - uses: actions/checkout@v4
