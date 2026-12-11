@@ -4,13 +4,14 @@ import {qwenCompletion,DEFAULT_AI_PROVIDER} from './qwen-workers-ai.mjs';
 import {openRouterCompletion} from './openrouter-retry.mjs';
 import {DEFAULT_OPENROUTER_MODEL} from './openrouter-model.mjs';
 import {sendWechatFamilyReport} from './wechat';
+import {canAttemptReportDelivery,reportFailureState,LATEST_REPORTS_SQL,PENDING_RECIPIENT_REPORTS_SQL,CLAIM_REPORT_SQL,RETIRE_OLDER_REPORTS_SQL} from './family-report-delivery.mjs';
 import {scheduledReportPeriods,reportPeriod,type ReportKind,type ReportPeriod} from './family-report-schedule';
 import {reportMetrics,reportMediaStories,reportEditorialInstructions,reportEditorialInput,parseReportNarrative,renderFamilyReport,type ReportFacts,type ReportGrowth,type ReportMoment,type ReportMedia} from './family-report-content';
 
 type ReportConfig={weekly:boolean;monthly:boolean;hour:number;timeZone:string};
 type Report={kind:ReportKind;period_start:string;period_end:string;body:string;created_at:string};
 type Recipient={id:string;context_cipher:string|null;context_updated_at:string|null};
-type Delivery={client_id:string;state:string;attempts:number;updated_at:string};
+type Delivery={client_id:string;state:string;attempts:number;updated_at:string;error_code:string|null};
 const hours=[8,12,20,21];
 const now=()=>new Date().toISOString();
 const clean=(v:unknown,len=150)=>typeof v==='string'?v.replace(/[\u0000-\u001f]+/g,' ').slice(0,len).trim():'';
@@ -133,60 +134,61 @@ export async function sendFamilyReportTest(env:Env,kind:unknown,connectionId:unk
  await sendWechatFamilyReport(env,connectionId,'【测试消息 · 不计入正式报告】\n'+body,crypto.randomUUID());
  return {accepted:true,kind,periodStart:period.start,periodEnd:period.end};
 }
-async function deliver(env:Env,report:Report,recipientId:string|null=null){
- const members=await env.DB.prepare('SELECT id,context_cipher,context_updated_at FROM wechat_connections WHERE enabled=1 AND report_subscribed=1 AND (? IS NULL OR id=?)').bind(recipientId,recipientId).all<Recipient>();
+async function deliver(env:Env,report:Report,recipientId:string|null=null,enroll=false,recoverExpired=false){
+ const members=await env.DB.prepare("SELECT id,context_cipher,context_updated_at FROM wechat_connections WHERE enabled=1 AND report_subscribed=1 AND (? IS NULL OR id=?) AND (?=1 OR EXISTS (SELECT 1 FROM family_report_deliveries d WHERE d.connection_id=wechat_connections.id AND d.kind=? AND d.period_start=?))").bind(recipientId,recipientId,enroll?1:0,report.kind,report.period_start).all<Recipient>();
  for(const member of members.results){
-  await env.DB.prepare("INSERT OR IGNORE INTO family_report_deliveries(kind,period_start,connection_id,client_id,state,updated_at) VALUES(?,?,?,?,'pending',?)").bind(report.kind,report.period_start,member.id,crypto.randomUUID(),now()).run();
-  const row=await env.DB.prepare('SELECT client_id,state,attempts,updated_at FROM family_report_deliveries WHERE kind=? AND period_start=? AND connection_id=?').bind(report.kind,report.period_start,member.id).first<Delivery>();
-  if(!row||row.state==='sent'||row.state==='failed'||row.attempts>=3)continue;
+  if(enroll)await env.DB.prepare("INSERT OR IGNORE INTO family_report_deliveries(kind,period_start,connection_id,client_id,state,updated_at) VALUES(?,?,?,?,'pending',?)").bind(report.kind,report.period_start,member.id,crypto.randomUUID(),now()).run();
+  const row=await env.DB.prepare('SELECT client_id,state,attempts,updated_at,error_code FROM family_report_deliveries WHERE kind=? AND period_start=? AND connection_id=?').bind(report.kind,report.period_start,member.id).first<Delivery>();
+  if(!row||!canAttemptReportDelivery(row,member,Date.now(),recoverExpired))continue;
   if(!member.context_cipher){
-   await env.DB.prepare("UPDATE family_report_deliveries SET state='waiting_context',error_code='WECHAT_CONTEXT_REQUIRED',updated_at=? WHERE kind=? AND period_start=? AND connection_id=? AND state NOT IN ('sent','failed','sending')").bind(now(),report.kind,report.period_start,member.id).run();
+   // Do not repeatedly update the wait timestamp: a new context must be
+   // compared against the original failed attempt, not the hourly Cron.
+   await env.DB.prepare("UPDATE family_report_deliveries SET state='waiting_context',error_code=COALESCE(error_code,'WECHAT_CONTEXT_REQUIRED'),updated_at=? WHERE kind=? AND period_start=? AND connection_id=? AND state=? AND attempts=? AND updated_at=?").bind(now(),report.kind,report.period_start,member.id,row.state,row.attempts,row.updated_at).run();
    continue;
   }
-  // A rejected or missing iLink conversation must be refreshed by an actual
-  // incoming message; do not burn retry budget on the same stale token hourly.
-  if(row.state==='waiting_context'&&(!member.context_updated_at||member.context_updated_at<=row.updated_at))continue;
-  const stale=new Date(Date.now()-30*60000).toISOString();
-  const claim=await env.DB.prepare("UPDATE family_report_deliveries SET state='sending',attempts=attempts+1,error_code=NULL,updated_at=? WHERE kind=? AND period_start=? AND connection_id=? AND attempts<3 AND (state IN ('pending','retry','waiting_context') OR (state='sending' AND updated_at<?))").bind(now(),report.kind,report.period_start,member.id,stale).run();
+  const claimedAt=now();
+  // Compare-and-swap prevents Cron and the incoming-message path from
+  // both sending a report. A newer report also invalidates this claim.
+  const claim=await env.DB.prepare(CLAIM_REPORT_SQL).bind(claimedAt,report.kind,report.period_start,member.id,row.state,row.attempts,row.updated_at).run();
   if(!claim.meta.changes)continue;
   try{
    const conf=await familyReportConfig(env);
    if(report.kind==='week'?!conf.weekly:!conf.monthly)throw Error('REPORT_DISABLED');
    await sendWechatFamilyReport(env,member.id,report.body,row.client_id);
-   await env.DB.prepare("UPDATE family_report_deliveries SET state='sent',error_code=NULL,updated_at=? WHERE kind=? AND period_start=? AND connection_id=?").bind(now(),report.kind,report.period_start,member.id).run();
+   await env.DB.prepare("UPDATE family_report_deliveries SET state='sent',error_code=NULL,updated_at=? WHERE kind=? AND period_start=? AND connection_id=? AND state='sending' AND attempts=? AND updated_at=?").bind(now(),report.kind,report.period_start,member.id,row.attempts+1,claimedAt).run();
   }catch(e){
-   const reason=errorCode(e),wait=['WECHAT_SEND_REJECTED','WECHAT_CONTEXT_REQUIRED','WECHAT_STALE_TOKEN','WECHAT_PROTOCOL_ERROR','WECHAT_CONTEXT_RESTRICTED'].includes(reason);
-   await env.DB.prepare('UPDATE family_report_deliveries SET state=?,error_code=?,updated_at=? WHERE kind=? AND period_start=? AND connection_id=?').bind(row.attempts+1>=3?'failed':wait?'waiting_context':'retry',reason,now(),report.kind,report.period_start,member.id).run();
+   const reason=errorCode(e),state=reportFailureState(reason,row.attempts+1);
+   // Do not log message bodies, identifiers or credentials.
+   console.warn(JSON.stringify({event:'FAMILY_REPORT_DELIVERY_FAILED',kind:report.kind,code:reason,state,attempts:row.attempts+1}));
+   await env.DB.prepare("UPDATE family_report_deliveries SET state=?,error_code=?,updated_at=? WHERE kind=? AND period_start=? AND connection_id=? AND state='sending' AND attempts=? AND updated_at=?").bind(state,reason,now(),report.kind,report.period_start,member.id,row.attempts+1,claimedAt).run();
   }
  }
 }
-// A new inbound context can release this recipient's queued reports now,
-// rather than after the next hourly Cron. Never regenerate reports here.
+// A new inbound context may release the latest report of each kind even if
+// it was generated days ago. Legacy expired rows are recoverable, but only
+// with a newer context; never resend successful or superseded reports.
 export async function retryPendingFamilyReportsForConnection(env:Env,connectionId:string):Promise<void>{
- const cutoff=new Date(Date.now()-36*3600000).toISOString();
- const rows=await env.DB.prepare("SELECT r.* FROM family_reports r JOIN family_report_deliveries d ON r.kind=d.kind AND r.period_start=d.period_start WHERE d.connection_id=? AND d.state IN ('pending','retry','waiting_context') AND r.created_at>=? ORDER BY r.created_at ASC LIMIT 4")
-  .bind(connectionId,cutoff).all<Report>();
+ const rows=await env.DB.prepare(PENDING_RECIPIENT_REPORTS_SQL).bind(connectionId).all<Report>();
  if(!rows.results.length)return;
  const conf=await familyReportConfig(env);
  for(const report of rows.results){
-  if(report.kind==='week'?conf.weekly:conf.monthly)await deliver(env,report,connectionId);
+  if(report.kind==='week'?conf.weekly:conf.monthly)await deliver(env,report,connectionId,false,true);
  }
 }
 
 export async function runFamilyReportCron(env:Env,at=new Date()):Promise<void>{
  const conf=await familyReportConfig(env);
- // A message without a valid conversation cannot remain "waiting" forever.
- const expired=new Date(at.getTime()-36*3600000).toISOString();
- await env.DB.prepare("UPDATE family_report_deliveries SET state='failed',error_code='REPORT_WINDOW_EXPIRED',updated_at=? WHERE state IN ('pending','waiting_context','retry','sending') AND EXISTS (SELECT 1 FROM family_reports r WHERE r.kind=family_report_deliveries.kind AND r.period_start=family_report_deliveries.period_start AND r.created_at<?)").bind(now(),expired).run();
  if(!conf.weekly&&!conf.monthly)return;
  const due=scheduledReportPeriods(at,conf.timeZone,conf.hour).filter(p=>p.kind==='week'?conf.weekly:conf.monthly);
  for(const period of due){
-  try{const report=await createReport(env,period);if(report)await deliver(env,report)}
+  try{const report=await createReport(env,period);if(report)await deliver(env,report,null,true)}
   catch(e){console.error(JSON.stringify({event:'FAMILY_REPORT_GENERATION_FAILED',kind:period.kind,code:errorCode(e)}))}
  }
- const cutoff=new Date(at.getTime()-36*3600000).toISOString();
- const recent=await env.DB.prepare('SELECT * FROM family_reports WHERE created_at>=? ORDER BY created_at DESC LIMIT 4').bind(cutoff).all<Report>();
- for(const report of recent.results){
+ // Supersede old undelivered reports without losing their last error.
+ // A stale sending lease can be retired; an active one must finish first.
+ await env.DB.prepare(RETIRE_OLDER_REPORTS_SQL).bind(now(),new Date(Date.now()-30*60000).toISOString()).run();
+ const latest=await env.DB.prepare(LATEST_REPORTS_SQL).all<Report>();
+ for(const report of latest.results){
   if(due.some(p=>p.kind===report.kind&&p.start===report.period_start))continue;
   if(report.kind==='week'?conf.weekly:conf.monthly)await deliver(env,report);
  }
